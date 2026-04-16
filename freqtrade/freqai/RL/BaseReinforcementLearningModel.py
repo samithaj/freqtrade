@@ -14,11 +14,6 @@ import pandas as pd
 import torch as th
 import torch.multiprocessing
 from pandas import DataFrame
-from sb3_contrib.common.maskable.callbacks import MaskableEvalCallback
-from sb3_contrib.common.maskable.utils import is_masking_supported
-from stable_baselines3.common.monitor import Monitor
-from stable_baselines3.common.utils import set_random_seed
-from stable_baselines3.common.vec_env import SubprocVecEnv, VecMonitor
 
 from freqtrade.exceptions import OperationalException
 from freqtrade.freqai.data_kitchen import FreqaiDataKitchen
@@ -36,10 +31,27 @@ torch.multiprocessing.set_sharing_strategy("file_system")
 SB3_MODELS = ["PPO", "A2C", "DQN"]
 SB3_CONTRIB_MODELS = ["TRPO", "ARS", "RecurrentPPO", "MaskablePPO", "QRDQN"]
 
+# Custom model types that bypass SB3 entirely.
+# Subclasses register themselves here or use model_type strings directly.
+CUSTOM_MODELS = ["GRPO", "SAC"]
+
 
 class BaseReinforcementLearningModel(IFreqaiModel):
     """
-    User created Reinforcement Learning Model prediction class
+    User created Reinforcement Learning Model prediction class.
+
+    Supports three backends:
+      - SB3 (stable-baselines3): PPO, A2C, DQN, etc.
+      - SB3-contrib: MaskablePPO, TRPO, etc.
+      - Custom: GRPO, SAC, or any model_type not in SB3/SB3-contrib.
+        Custom models bypass SB3 entirely — subclasses implement fit() to
+        create and train the model, and the model must expose
+        .predict(observations, deterministic=True) -> (action, state).
+
+    Set model_type in config:
+        "rl_config": {"model_type": "GRPO"}   # Custom Optimus GRPO
+        "rl_config": {"model_type": "SAC"}     # Custom Optimus Discrete SAC
+        "rl_config": {"model_type": "PPO"}     # SB3 PPO (original behavior)
     """
 
     def __init__(self, **kwargs) -> None:
@@ -49,34 +61,53 @@ class BaseReinforcementLearningModel(IFreqaiModel):
             max(int(self.max_system_threads / 2), 1),
         )
         th.set_num_threads(self.max_threads)
-        self.reward_params = self.freqai_info["rl_config"]["model_reward_parameters"]
-        self.train_env: VecMonitor | SubprocVecEnv | gym.Env = gym.Env()
-        self.eval_env: VecMonitor | SubprocVecEnv | gym.Env = gym.Env()
-        self.eval_callback: MaskableEvalCallback | None = None
-        self.model_type = self.freqai_info["rl_config"]["model_type"]
+        self.reward_params = self.freqai_info["rl_config"].get("model_reward_parameters", {})
+        self.train_env: gym.Env | Any = gym.Env()
+        self.eval_env: gym.Env | Any = gym.Env()
+        self.eval_callback: Any | None = None
+        self.model_type = self.freqai_info["rl_config"].get("model_type", "")
         self.rl_config = self.freqai_info["rl_config"]
         self.df_raw: DataFrame = DataFrame()
         self.continual_learning = self.freqai_info.get("continual_learning", False)
-        if self.model_type in SB3_MODELS:
-            import_str = "stable_baselines3"
-        elif self.model_type in SB3_CONTRIB_MODELS:
-            import_str = "sb3_contrib"
-        else:
-            raise OperationalException(
-                f"{self.model_type} not available in stable_baselines3 or "
-                f"sb3_contrib. please choose one of {SB3_MODELS} or "
-                f"{SB3_CONTRIB_MODELS}"
-            )
 
-        mod = importlib.import_module(import_str, self.model_type)
-        self.MODELCLASS = getattr(mod, self.model_type)
-        self.policy_type = self.freqai_info["rl_config"]["policy_type"]
+        self.is_custom_model = self._is_custom_model_type(self.model_type)
+        self.MODELCLASS: Any = None
+
+        if self.is_custom_model:
+            # Custom models (GRPO, SAC, etc.) — no SB3 dependency
+            logger.info(f"Using custom RL backend: {self.model_type}")
+            self.dd.model_type = f"custom_{self.model_type.lower()}"
+        else:
+            # SB3 / SB3-contrib models — original behavior
+            if self.model_type in SB3_MODELS:
+                import_str = "stable_baselines3"
+            elif self.model_type in SB3_CONTRIB_MODELS:
+                import_str = "sb3_contrib"
+            else:
+                raise OperationalException(
+                    f"{self.model_type} not available in stable_baselines3, "
+                    f"sb3_contrib, or custom models. Choose one of "
+                    f"{SB3_MODELS}, {SB3_CONTRIB_MODELS}, or {CUSTOM_MODELS}"
+                )
+            mod = importlib.import_module(import_str, self.model_type)
+            self.MODELCLASS = getattr(mod, self.model_type)
+            self.dd.model_type = import_str
+
+        self.policy_type = self.rl_config.get("policy_type", "MlpPolicy")
         self.unset_outlier_removal()
         self.net_arch = self.rl_config.get("net_arch", [128, 128])
-        self.dd.model_type = import_str
         self.tensorboard_callback: TensorboardCallback = TensorboardCallback(
             verbose=1, actions=BaseActions
         )
+
+    @staticmethod
+    def _is_custom_model_type(model_type: str) -> bool:
+        """Check if model_type is a custom (non-SB3) backend."""
+        if model_type in CUSTOM_MODELS:
+            return True
+        if model_type and model_type not in SB3_MODELS and model_type not in SB3_CONTRIB_MODELS:
+            return True
+        return False
 
     def unset_outlier_removal(self):
         """
@@ -92,7 +123,7 @@ class BaseReinforcementLearningModel(IFreqaiModel):
         if self.ft_params.get("DI_threshold", False):
             self.ft_params.update({"DI_threshold": False})
             logger.warning("User tried to use DI_threshold with RL. Deactivating DI_threshold.")
-        if self.freqai_info["data_split_parameters"].get("shuffle", False):
+        if self.freqai_info.get("data_split_parameters", {}).get("shuffle", False):
             self.freqai_info["data_split_parameters"].update({"shuffle": False})
             logger.warning("User tried to shuffle training data. Setting shuffle to False")
 
@@ -158,12 +189,12 @@ class BaseReinforcementLearningModel(IFreqaiModel):
         dk: FreqaiDataKitchen,
     ):
         """
-        User can override this if they are using a custom MyRLEnv
-        :param data_dictionary: dict = common data dictionary containing train and test
-            features/labels/weights.
-        :param prices_train/test: DataFrame = dataframe comprised of the prices to be used in the
-            environment during training or testing
-        :param dk: FreqaiDataKitchen = the datakitchen for the current pair
+        Set up training and evaluation environments.
+
+        For custom models (GRPO, SAC): creates plain gym environments without
+        SB3 Monitor/MaskableEvalCallback wrappers.
+
+        For SB3 models: uses Monitor and MaskableEvalCallback as before.
         """
         train_df = data_dictionary["train_features"]
         test_df = data_dictionary["test_features"]
@@ -171,15 +202,28 @@ class BaseReinforcementLearningModel(IFreqaiModel):
         env_info = self.pack_env_dict(dk.pair)
 
         self.train_env = self.MyRLEnv(df=train_df, prices=prices_train, **env_info)
-        self.eval_env = Monitor(self.MyRLEnv(df=test_df, prices=prices_test, **env_info))
-        self.eval_callback = MaskableEvalCallback(
-            self.eval_env,
-            deterministic=True,
-            render=False,
-            eval_freq=len(train_df),
-            best_model_save_path=str(dk.data_path),
-            use_masking=(self.model_type == "MaskablePPO" and is_masking_supported(self.eval_env)),
-        )
+
+        if self.is_custom_model:
+            # Custom models don't need SB3 Monitor or MaskableEvalCallback
+            self.eval_env = self.MyRLEnv(df=test_df, prices=prices_test, **env_info)
+            self.eval_callback = None
+        else:
+            # SB3 models use Monitor and eval callback
+            from sb3_contrib.common.maskable.callbacks import MaskableEvalCallback
+            from sb3_contrib.common.maskable.utils import is_masking_supported
+            from stable_baselines3.common.monitor import Monitor
+
+            self.eval_env = Monitor(self.MyRLEnv(df=test_df, prices=prices_test, **env_info))
+            self.eval_callback = MaskableEvalCallback(
+                self.eval_env,
+                deterministic=True,
+                render=False,
+                eval_freq=len(train_df),
+                best_model_save_path=str(dk.data_path),
+                use_masking=(
+                    self.model_type == "MaskablePPO" and is_masking_supported(self.eval_env)
+                ),
+            )
 
         actions = self.train_env.get_actions()
         self.tensorboard_callback = TensorboardCallback(verbose=1, actions=actions)
@@ -210,6 +254,15 @@ class BaseReinforcementLearningModel(IFreqaiModel):
         Agent customizations and abstract Reinforcement Learning customizations
         go in here. Abstract method, so this function must be overridden by
         user class.
+
+        For custom models (GRPO, SAC):
+          - Create your model using self.train_env
+          - Train it (model.learn / trainer.learn)
+          - Return the trained model (must have .predict(obs, deterministic=True))
+
+        For SB3 models:
+          - Use self.MODELCLASS, self.policy_type, self.train_env
+          - Return the trained SB3 model
         """
         return
 
@@ -367,8 +420,8 @@ class BaseReinforcementLearningModel(IFreqaiModel):
         """
         drop_list = ["%-raw_open", "%-raw_low", "%-raw_high", "%-raw_close"]
 
-        if self.rl_config["drop_ohlc_from_features"]:
-            df.drop(drop_list, axis=1, inplace=True)
+        if self.rl_config.get("drop_ohlc_from_features", False):
+            df.drop(drop_list, axis=1, inplace=True, errors="ignore")
             feature_list = dk.training_features_list
             dk.training_features_list = [e for e in feature_list if e not in drop_list]
 
@@ -378,13 +431,18 @@ class BaseReinforcementLearningModel(IFreqaiModel):
         """
         Can be used by user if they are trying to limit_ram_usage *and*
         perform continual learning.
-        For now, this is unused.
         """
+        if self.is_custom_model:
+            # Custom models handle their own loading via fit()
+            logger.info("Custom model loading is handled in fit(). Skipping disk load.")
+            return None
+
         exists = Path(dk.data_path / f"{dk.model_filename}_model").is_file()
         if exists:
             model = self.MODELCLASS.load(dk.data_path / f"{dk.model_filename}_model")
         else:
             logger.info("No model file on disk to continue learning from.")
+            model = None
 
         return model
 
@@ -505,6 +563,8 @@ def make_env(
         env = MyRLEnv(df=train_df, prices=price, id=env_id, seed=seed + rank, **env_info)
 
         return env
+
+    from stable_baselines3.common.utils import set_random_seed
 
     set_random_seed(seed)
     return _init
